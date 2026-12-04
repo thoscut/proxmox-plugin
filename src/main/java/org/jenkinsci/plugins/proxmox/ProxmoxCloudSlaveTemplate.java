@@ -597,13 +597,7 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
     }
 
     private Object readResolve() {
-        // Initialize transient fields after deserialization
-        if (currentlyProvisioning == null) {
-            currentlyProvisioning = new AtomicInteger(0);
-        }
-        if (labelSet == null) {
-            // labelSet will be initialized lazily in getLabelAtoms()
-        }
+        // The transient fields are created lazily (provisioningCounter(), getLabelAtoms()).
         // Initialize new fields with defaults for old configurations
         if (waitForGuestAgentTimeoutSeconds == 0) {
             waitForGuestAgentTimeoutSeconds = 120;
