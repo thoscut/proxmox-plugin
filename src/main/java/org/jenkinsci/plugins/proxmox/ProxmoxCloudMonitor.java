@@ -58,7 +58,7 @@ public class ProxmoxCloudMonitor extends AsyncPeriodicWork {
                         
                         // Log summary information
                         listener.getLogger().println(String.format(
-                            "[Proxmox Monitor] %s: %d slaves (%d online, %d offline), %.1f%% success rate",
+                            "[Proxmox Monitor] %s: %d agents (%d online, %d offline), %.1f%% success rate",
                             datacenter.getDatacenterDescription(),
                             stats.getCurrentSlaveCount(),
                             stats.getOnlineSlaves(),

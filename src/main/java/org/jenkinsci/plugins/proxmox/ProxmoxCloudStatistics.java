@@ -284,7 +284,7 @@ public class ProxmoxCloudStatistics implements Serializable {
             return "⚠️ NO NODE DATA";
         }
         
-        return String.format("✅ %d/%d nodes online - %d slaves (%d online, %d offline)", 
+        return String.format("✅ %d/%d nodes online - %d agents (%d online, %d offline)", 
                            onlineNodes, totalNodes, currentSlaveCount, onlineSlaves, offlineSlaves);
     }
     
@@ -307,13 +307,13 @@ public class ProxmoxCloudStatistics implements Serializable {
         
         // Current Status
         report.append("--- CURRENT STATUS ---\n");
-        report.append("Total Slaves: ").append(currentSlaveCount).append("\n");
+        report.append("Total Agents: ").append(currentSlaveCount).append("\n");
         report.append("Online: ").append(onlineSlaves).append("\n");
         report.append("Offline: ").append(offlineSlaves).append("\n");
         report.append("Temporarily Offline: ").append(temporarilyOfflineSlaves).append("\n");
         report.append("Provisioning: ").append(provisioningSlaves).append("\n");
         report.append("Instance Cap: ").append(datacenter.getInstanceCap()).append("\n");
-        report.append("Available Capacity: ").append(Math.max(0, datacenter.getInstanceCap() - currentSlaveCount)).append("\n\n");
+        report.append("Available Capacity: ").append(datacenter.getInstanceCap() <= 0 ? "no limit" : String.valueOf(datacenter.remainingCapacity())).append("\n\n");
         
         // Node Health
         report.append("--- NODE HEALTH ---\n");

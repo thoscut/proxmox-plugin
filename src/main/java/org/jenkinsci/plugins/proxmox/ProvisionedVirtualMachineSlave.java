@@ -43,8 +43,16 @@ public class ProvisionedVirtualMachineSlave extends AbstractCloudSlave implement
     private final String datacenterDescription;
     private final String datacenterNode;
     private final Integer virtualMachineId;
-    private transient int limitedBuildsCount = 0;
-    private transient int buildsExecuted = 0;
+    /**
+     * The number of builds after which the agent and its clone are removed, 0 for no limit. Kept
+     * in the agent's configuration, so the limit and the count survive a restart of Jenkins.
+     */
+    private int limitedBuildsCount;
+
+    private int buildsExecuted;
+
+    /** The name of the template the agent was provisioned from; {@code null} for older agents. */
+    private String templateName;
 
     /** Identifies the agent for the cloud statistics plugin. */
     private ProvisioningActivity.Id provisioningId;
@@ -169,6 +177,19 @@ public class ProvisionedVirtualMachineSlave extends AbstractCloudSlave implement
         this.provisioningId = id;
     }
 
+    /**
+     * @return the name of the template the agent was provisioned from, or {@code null} if an older
+     *     version of the plugin provisioned it
+     */
+    @CheckForNull
+    public String getTemplateName() {
+        return templateName;
+    }
+
+    public void setTemplateName(String templateName) {
+        this.templateName = templateName;
+    }
+
     public void setLimitedBuildsCount(int count) {
         this.limitedBuildsCount = count;
     }
@@ -188,6 +209,12 @@ public class ProvisionedVirtualMachineSlave extends AbstractCloudSlave implement
     public void incrementBuildsExecuted() {
         buildsExecuted++;
         if (limitedBuildsCount <= 0 || buildsExecuted < limitedBuildsCount) {
+            // Keeps the count across a restart of Jenkins; does nothing for an agent Jenkins does not know.
+            try {
+                Jenkins.get().updateNode(this);
+            } catch (IOException | RuntimeException e) {
+                LOGGER.log(Level.FINE, "Could not save the build count of " + getNodeName(), e);
+            }
             return;
         }
         try {

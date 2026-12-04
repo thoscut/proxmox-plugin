@@ -87,7 +87,9 @@ The revert policy decides when the virtual machine is rolled back to the selecte
 ### Agents provisioned on demand
 
 Add one or more agent templates to the datacenter ("Agent Templates" in the cloud
-configuration) and set the instance cap of the datacenter. A template describes:
+configuration). The instance cap of the datacenter limits how many agents all its templates
+provision at the same time; each template can have a lower cap of its own. `0` means no limit.
+Agents on existing virtual machines do not count. A template describes:
 
 -   **Template Name** and **Labels**: builds that ask for one of the labels get an agent from
     this template.
@@ -97,11 +99,19 @@ configuration) and set the instance cap of the datacenter. A template describes:
     used if selected and supported by the storage, otherwise a full clone.
 -   **Remote FS**, **Executors**, **Launcher** and **Retention strategy** of the agents.
 -   **Start VM**, **Startup wait** and **Wait for guest agent**: how the clone is brought up.
--   **Post-clone command**: optional command that is run in the clone through the guest agent.
+-   **Post-clone command**: optional command that is run in the clone through the guest agent
+    before the agent connects. If the guest agent does not answer, or the command times out or
+    fails, the provisioning fails and the clone is deleted, so no half-prepared agent is used.
+-   **Max idle minutes**: without a selected retention strategy, an idle agent is removed, and its
+    clone deleted, after this time.
 -   **Limited builds**: optionally remove the agent, and delete its clone, after that many builds.
 
-Clones are named after the template. An hourly task removes provisioned agents whose virtual
-machine no longer exists in Proxmox.
+Agents and their clones are named `<template>-<jenkins id>-<number>`, for example
+`Ubuntu-24-04-Docker-1a2b3c4d-1764812345678`: characters that Proxmox does not accept in the
+name of a virtual machine become dashes, and the Jenkins id is derived from the Jenkins URL.
+If provisioning fails after the clone was created, the clone is deleted at once. An hourly task
+removes provisioned agents whose virtual machine no longer exists in Proxmox, and deletes clones
+of this Jenkins that lost their agent (running ones only with "Force Cleanup Running VMs").
 
 The launcher "Launch agent via QEMU Guest Agent" starts the agent process inside the virtual
 machine through the guest agent, so no SSH access is needed.

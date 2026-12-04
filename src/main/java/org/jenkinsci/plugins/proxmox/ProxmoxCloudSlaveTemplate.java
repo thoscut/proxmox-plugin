@@ -1,12 +1,15 @@
 package org.jenkinsci.plugins.proxmox;
 
 import hudson.Extension;
+import hudson.RelativePath;
+import hudson.Util;
 import hudson.model.AbstractDescribableImpl;
 import hudson.model.Descriptor;
 import hudson.model.Label;
 import hudson.model.Node;
 import hudson.model.labels.LabelAtom;
 import hudson.slaves.Cloud;
+import hudson.slaves.CloudRetentionStrategy;
 import hudson.slaves.ComputerLauncher;
 import hudson.slaves.NodeProperty;
 import hudson.slaves.RetentionStrategy;
@@ -15,12 +18,15 @@ import hudson.util.ListBoxModel;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -32,6 +38,7 @@ import org.jenkinsci.plugins.proxmox.pve2api.Connector;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
 import org.kohsuke.stapler.QueryParameter;
+
 import org.kohsuke.stapler.verb.POST;
 
 public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCloudSlaveTemplate> {
@@ -123,8 +130,9 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
         this.waitForGuestAgentTimeoutSeconds = waitForGuestAgentTimeoutSeconds > 0 ? waitForGuestAgentTimeoutSeconds : 120;
     }
 
+    /** @return whether the template's agents carry the label, which may be an expression such as {@code linux && docker} */
     public boolean canProvision(Label label) {
-        return label == null || getLabelAtoms().contains(label);
+        return label == null || label.matches(getLabelAtoms());
     }
 
     private Set<LabelAtom> getLabelAtoms() {
@@ -135,150 +143,195 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
     }
 
     public ProvisionedVirtualMachineSlave provision(Datacenter datacenter) throws Exception {
-        // For backward compatibility - generate a name if not provided
         return provision(datacenter, null);
     }
 
+    /**
+     * Clones the template virtual machine, brings the clone up and returns the agent for it. If
+     * anything fails after the clone was created, the clone is deleted again, so a failed attempt
+     * leaves nothing behind in Proxmox.
+     *
+     * @param plannedNodeName the name of the agent and of the clone; generated if {@code null}
+     */
     public ProvisionedVirtualMachineSlave provision(Datacenter datacenter, String plannedNodeName) throws Exception {
-        // Validate required configuration
         if (templateVmId == null || templateVmId.trim().isEmpty()) {
-            String errorMessage = "Template VM ID is not configured for template '" + templateName +
-                                  "'. Please configure the template in Jenkins cloud settings.";
+            String errorMessage = "Template VM ID is not configured for template '" + templateName
+                    + "'. Please configure the template in Jenkins cloud settings.";
             LOGGER.log(Level.SEVERE, errorMessage);
             throw new IllegalStateException(errorMessage);
         }
 
-        int currentCount = getCurrentSlaveCount();
-        int instanceCap = getInstanceCap();
-        if (currentCount >= instanceCap) {
-            LOGGER.log(Level.WARNING, "Instance cap reached for template {0}: {1}/{2} slaves running",
-                      new Object[]{templateName, currentCount, instanceCap});
-            throw new IllegalStateException("Instance cap reached for template: " + templateName +
-                                          " (" + currentCount + "/" + instanceCap + " slaves running)");
-        }
-
-        LOGGER.log(Level.INFO, "Provisioning new slave for template {0}: {1}/{2} slaves currently running",
-                  new Object[]{templateName, currentCount, instanceCap});
-
-        if (currentlyProvisioning == null) {
-            currentlyProvisioning = new AtomicInteger(0);
-        }
-        currentlyProvisioning.incrementAndGet();
+        Connector proxmoxApi = null;
+        Integer clonedVmId = null;
         try {
-            Connector proxmoxApi = datacenter.proxmoxInstance();
-            // Use the planned node name if provided, otherwise generate one
-            String cloneName = (plannedNodeName != null) ? plannedNodeName : generateCloneName(proxmoxApi);
-            Integer clonedVmId = cloneVmFromTemplate(proxmoxApi, cloneName);
-            
+            proxmoxApi = datacenter.proxmoxInstance();
+            String cloneName = plannedNodeName != null ? plannedNodeName : newAgentName();
+            clonedVmId = cloneVmFromTemplate(proxmoxApi, cloneName);
+
             if (startVM) {
                 startClonedVm(proxmoxApi, clonedVmId, cloneName);
-
-                // Wait for guest agent if configured
-                if (waitForGuestAgent) {
+                if (waitForGuestAgent && !isPostCloneCommandConfigured()) {
                     waitForGuestAgentReady(proxmoxApi, clonedVmId, cloneName);
                 }
             }
 
-            // Execute post-clone command if configured
-            if (runPostCloneCommand && postCloneCommand != null && !postCloneCommand.trim().isEmpty()) {
+            if (isPostCloneCommandConfigured()) {
                 executePostCloneCommand(proxmoxApi, clonedVmId, cloneName);
             }
 
-            // Prepare node properties, adding limited builds property if configured
-            List<NodeProperty<?>> enhancedNodeProperties = new java.util.ArrayList<>();
-            if (nodeProperties != null) {
-                enhancedNodeProperties.addAll(nodeProperties);
-            }
-
-            // Add DisableDeferredWipeoutNodeProperty if limited builds is configured
+            ProvisionedVirtualMachineSlave agent = new ProvisionedVirtualMachineSlave(
+                    cloneName,
+                    "Provisioned from the Proxmox template " + templateName,
+                    remoteFS,
+                    numExecutors,
+                    Node.Mode.NORMAL,
+                    labels,
+                    launcher,
+                    effectiveRetentionStrategy(),
+                    nodeProperties,
+                    datacenter.getDatacenterDescription(),
+                    datacenterNode,
+                    clonedVmId,
+                    snapshotName,
+                    startVM,
+                    startupWaitingPeriodSeconds);
+            agent.setTemplateName(templateName);
             if (limitedBuildsBeforeDisconnect > 0) {
-                try {
-                    Class<?> disableWipeoutClass = Class.forName("hudson.model.DisableDeferredWipeoutNodeProperty");
-                    NodeProperty<?> disableWipeoutProperty = (NodeProperty<?>) disableWipeoutClass.getDeclaredConstructor().newInstance();
-                    enhancedNodeProperties.add(disableWipeoutProperty);
-                } catch (Exception e) {
-                    LOGGER.log(Level.FINE, "DisableDeferredWipeoutNodeProperty not available, skipping", e);
-                }
-
-                // Add limited builds property
-                try {
-                    Class<?> limitedBuildsClass = Class.forName("hudson.slaves.NodeProperty");
-                    // Note: The actual implementation of limited builds counting is handled by the node itself
-                    // We set a marker that will be checked during build execution
-                } catch (Exception e) {
-                    LOGGER.log(Level.FINE, "Could not configure limited builds property", e);
-                }
+                agent.setLimitedBuildsCount(limitedBuildsBeforeDisconnect);
             }
-
-            ProvisionedVirtualMachineSlave slave = new ProvisionedVirtualMachineSlave(
-                cloneName,
-                "Proxmox Cloud Slave from template " + templateName,
-                remoteFS,
-                numExecutors,
-                Node.Mode.NORMAL,
-                labels,
-                launcher,
-                retentionStrategy,
-                enhancedNodeProperties,
-                datacenter.getDatacenterDescription(),
-                datacenterNode,
-                clonedVmId,
-                snapshotName,
-                startVM,
-                startupWaitingPeriodSeconds
-            );
-
-            // Set limited builds counter if configured
-            if (limitedBuildsBeforeDisconnect > 0) {
-                slave.setLimitedBuildsCount(limitedBuildsBeforeDisconnect);
+            return agent;
+        } catch (Exception e) {
+            if (clonedVmId != null) {
+                deleteFailedClone(proxmoxApi, clonedVmId);
             }
-
-            return slave;
-        } finally {
-            if (currentlyProvisioning != null) {
-                currentlyProvisioning.decrementAndGet();
-            }
+            throw e;
         }
     }
 
     /**
-     * Get a short Jenkins instance identifier.
-     * Uses a hash of the Jenkins root URL for consistent identification across restarts.
+     * The retention strategy of the agents. Without a selected strategy, agents are removed after
+     * {@link #getMaxIdleMinutes()} idle minutes, so that clones do not run forever.
      */
-    private static String getJenkinsInstanceId() {
+    RetentionStrategy<?> effectiveRetentionStrategy() {
+        if (retentionStrategy != null) {
+            return retentionStrategy;
+        }
+        return new CloudRetentionStrategy(Math.max(1, maxIdleMinutes));
+    }
+
+    private boolean isPostCloneCommandConfigured() {
+        return runPostCloneCommand && postCloneCommand != null && !postCloneCommand.trim().isEmpty();
+    }
+
+    /** Stops and deletes a clone whose provisioning failed; failures are only logged. */
+    private void deleteFailedClone(Connector proxmoxApi, Integer vmId) {
+        LOGGER.log(Level.INFO, "Provisioning from template {0} failed; deleting the clone {1}", new Object[] {
+            templateName, String.valueOf(vmId)
+        });
         try {
-            String rootUrl = Jenkins.get().getRootUrl();
-            if (rootUrl != null && !rootUrl.isEmpty()) {
-                // Use hash of root URL for consistent short ID
-                int hash = rootUrl.hashCode();
-                return String.format("%08x", hash & 0xFFFFFFFFL);
+            if (proxmoxApi.isQemuMachineRunning(datacenterNode, vmId)) {
+                String stopTask = proxmoxApi.stopQemuMachine(datacenterNode, vmId);
+                proxmoxApi.waitForTaskToFinish(datacenterNode, stopTask);
             }
-            // Fallback: use Jenkins version + startup time hash
-            String version = Jenkins.get().VERSION;
-            long startTime = Jenkins.get().getInitLevel().ordinal();
-            int hash = (version + startTime).hashCode();
-            return String.format("%08x", hash & 0xFFFFFFFFL);
-        } catch (Exception e) {
-            LOGGER.log(Level.FINE, "Could not get Jenkins instance identifier, using default", e);
-            return "00000000";
+            proxmoxApi.deleteQemuMachine(datacenterNode, vmId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOGGER.log(Level.WARNING, "Interrupted while deleting the failed clone " + vmId, e);
+        } catch (LoginException | IOException | RuntimeException e) {
+            // The hourly cleanup finds the clone by its name and deletes it later.
+            LOGGER.log(Level.WARNING, "Could not delete the failed clone " + vmId, e);
         }
     }
 
-    private String generateCloneName(Connector proxmoxApi) throws LoginException, IOException {
-        // Get the actual template VM name from Proxmox using the template VM ID
-        Integer templateVmIdInt = Integer.parseInt(templateVmId);
-        String actualTemplateName = proxmoxApi.getQemuMachines().get(templateVmIdInt);
+    // ------------------------------------------------------------------
+    // Names of agents and clones
+    // ------------------------------------------------------------------
 
-        // Fallback to configured template name if not found
-        if (actualTemplateName == null) {
-            LOGGER.log(Level.WARNING, "Could not find template VM with ID {0}, using configured template name: {1}",
-                      new Object[]{templateVmId.toString(), templateName});
-            actualTemplateName = templateName;
+    private static final AtomicLong LAST_NAME_STAMP = new AtomicLong();
+
+    /**
+     * @return a new name for an agent and its clone: {@code <template>-<jenkins id>-<stamp>}. The
+     *     template part is a valid host name label, as Proxmox requires for the names of virtual
+     *     machines; the Jenkins id lets the cleanup recognise the clones of this Jenkins; the stamp
+     *     is unique even for names that are created in the same millisecond.
+     */
+    String newAgentName() {
+        long now = System.currentTimeMillis();
+        long stamp = LAST_NAME_STAMP.updateAndGet(last -> Math.max(last + 1, now));
+        return clonePrefix(templateName, Datacenter.getJenkinsInstanceId()) + stamp;
+    }
+
+    /** @return the prefix of the names of all clones of a template that this Jenkins created */
+    static String clonePrefix(String templateName, String jenkinsInstanceId) {
+        return dnsLabel(templateName) + "-" + jenkinsInstanceId + "-";
+    }
+
+    /**
+     * @return the text reduced to letters, digits and single dashes, so it can be part of a host
+     *     name ("Ubuntu 22.04 Docker" becomes "Ubuntu-22-04-Docker")
+     */
+    static String dnsLabel(String text) {
+        String label = text == null ? "" : text.replaceAll("[^A-Za-z0-9]+", "-");
+        label = label.replaceAll("^-+|-+$", "");
+        if (label.length() > 40) {
+            label = label.substring(0, 40).replaceAll("-+$", "");
         }
+        return label.isEmpty() ? "proxmox-agent" : label;
+    }
 
-        // Include Jenkins instance ID in VM name to identify which Jenkins instance created it
-        String instanceId = getJenkinsInstanceId();
-        return actualTemplateName + "-" + instanceId + "-" + System.currentTimeMillis();
+    // ------------------------------------------------------------------
+    // Capacity
+    // ------------------------------------------------------------------
+
+    /**
+     * @return how many more agents the template's instance cap allows, {@code Integer.MAX_VALUE}
+     *     if it has no cap (0)
+     */
+    int remainingCapacity() {
+        if (instanceCap <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        return Math.max(0, instanceCap - getCurrentAgentCount());
+    }
+
+    /** Counts an agent that was planned for this template until {@link #release()} is called. */
+    void reserve() {
+        provisioningCounter().incrementAndGet();
+    }
+
+    /** Ends a {@link #reserve()} once the planned agent was provisioned or failed. */
+    void release() {
+        provisioningCounter().decrementAndGet();
+    }
+
+    private synchronized AtomicInteger provisioningCounter() {
+        if (currentlyProvisioning == null) {
+            currentlyProvisioning = new AtomicInteger(0);
+        }
+        return currentlyProvisioning;
+    }
+
+    /** @return whether the agent was provisioned from this template */
+    boolean isTemplateOf(ProvisionedVirtualMachineSlave agent) {
+        String name = agent.getTemplateName();
+        if (name != null) {
+            return templateName.equals(name);
+        }
+        // Agents of older versions were named "<template name>-<timestamp>".
+        String nodeName = agent.getNodeName();
+        int dashIndex = nodeName.lastIndexOf('-');
+        return dashIndex > 0 && templateName.equals(nodeName.substring(0, dashIndex));
+    }
+
+    /** @return the agents of this template that exist, are planned or are being provisioned */
+    private int getCurrentAgentCount() {
+        int count = 0;
+        for (Node node : Jenkins.get().getNodes()) {
+            if (node instanceof ProvisionedVirtualMachineSlave && isTemplateOf((ProvisionedVirtualMachineSlave) node)) {
+                count++;
+            }
+        }
+        return count + provisioningCounter().get();
     }
 
     private Integer cloneVmFromTemplate(Connector proxmoxApi, String cloneName)
@@ -543,56 +596,8 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
         }
     }
 
-    private int getCurrentSlaveCount() {
-        int onlineCount = 0;
-        int offlineCount = 0;
-        int tempOfflineCount = 0;
-        int totalMatchingNodes = 0;
-        
-        for (Node node : Jenkins.get().getNodes()) {
-            if (node instanceof ProxmoxAgent) {
-                if (templateName.equals(getTemplateNameFromSlave(node))) {
-                    totalMatchingNodes++;
-                    hudson.model.Computer computer = node.toComputer();
-                    if (computer != null) {
-                        if (!computer.isOffline()) {
-                            onlineCount++;
-                        } else if (!(computer.getOfflineCause() instanceof hudson.slaves.OfflineCause.UserCause)) {
-                            tempOfflineCount++;
-                        } else {
-                            offlineCount++;
-                        }
-                    } else {
-                        offlineCount++;
-                    }
-                }
-            }
-        }
-        
-        int currentlyProvisioningCount = (currentlyProvisioning != null ? currentlyProvisioning.get() : 0);
-        int activeCount = onlineCount + tempOfflineCount + currentlyProvisioningCount;
-        
-        LOGGER.log(Level.FINE, "Slave count for template {0}: {1} online, {2} temp-offline, {3} offline, {4} provisioning = {5} active ({6} total nodes)", 
-                  new Object[]{templateName, onlineCount, tempOfflineCount, offlineCount, currentlyProvisioningCount, activeCount, totalMatchingNodes});
-        
-        // Only count online, temporarily offline, and currently provisioning VMs
-        return activeCount;
-    }
-
-    private String getTemplateNameFromSlave(Node slave) {
-        String slaveName = slave.getNodeName();
-        int dashIndex = slaveName.lastIndexOf('-');
-        return dashIndex > 0 ? slaveName.substring(0, dashIndex) : slaveName;
-    }
-
     private Object readResolve() {
-        // Initialize transient fields after deserialization
-        if (currentlyProvisioning == null) {
-            currentlyProvisioning = new AtomicInteger(0);
-        }
-        if (labelSet == null) {
-            // labelSet will be initialized lazily in getLabelAtoms()
-        }
+        // The transient fields are created lazily (provisioningCounter(), getLabelAtoms()).
         // Initialize new fields with defaults for old configurations
         if (waitForGuestAgentTimeoutSeconds == 0) {
             waitForGuestAgentTimeoutSeconds = 120;
@@ -601,143 +606,93 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
     }
 
     /**
-     * Execute the post-clone command on the newly cloned VM using guest agent
+     * Runs the post-clone command in the clone through the QEMU guest agent and waits for it. The
+     * command prepares the agent, so the provisioning fails (and the clone is deleted) if the guest
+     * agent does not answer, the command does not finish in time or exits with an error.
      */
-    private void executePostCloneCommand(Connector proxmoxApi, Integer vmId, String vmName) {
-        LOGGER.log(Level.INFO, "Executing post-clone command on VM {0} (ID: {1})", new Object[]{vmName, vmId});
-        LOGGER.log(Level.INFO, "Command: {0}", postCloneCommand);
+    private void executePostCloneCommand(Connector proxmoxApi, Integer vmId, String vmName)
+            throws LoginException, IOException, InterruptedException {
+        LOGGER.log(Level.INFO, "Executing post-clone command on VM {0} (ID: {1})", new Object[] {vmName, vmId});
 
-        try {
-            // Check if guest agent is available
-            if (!proxmoxApi.isGuestAgentAvailable(datacenterNode, vmId)) {
-                LOGGER.log(Level.WARNING, "Guest agent not available on VM {0}. Skipping post-clone command execution.", vmName);
-                return;
-            }
-
-            // Execute the command
-            String pid = proxmoxApi.executeGuestCommand(datacenterNode, vmId, postCloneCommand);
-            LOGGER.log(Level.INFO, "Post-clone command started with PID: {0}", pid);
-
-            // Wait for command completion
-            LOGGER.log(Level.INFO, "Waiting for post-clone command completion (timeout: {0} seconds)", postCloneCommandTimeout);
-
-            long startTime = System.currentTimeMillis();
-            long timeoutMs = postCloneCommandTimeout * 1000L;
-            JSONObject status = null;
-            boolean completed = false;
-
-            while (!completed && (System.currentTimeMillis() - startTime) < timeoutMs) {
-                Thread.sleep(2000); // Check every 2 seconds
-
-                status = proxmoxApi.getGuestCommandStatus(datacenterNode, vmId, pid);
-                LOGGER.log(Level.INFO, "Command status response: {0}", status.toString());
-
-                // Handle different formats for the 'exited' field
-                if (status.has("exited")) {
-                    Object exitedObj = status.get("exited");
-                    boolean hasExited = false;
-
-                    if (exitedObj instanceof Boolean) {
-                        hasExited = (Boolean) exitedObj;
-                    } else if (exitedObj instanceof Number) {
-                        hasExited = ((Number) exitedObj).intValue() != 0;
-                    } else if (exitedObj instanceof String) {
-                        String exitedStr = (String) exitedObj;
-                        hasExited = "true".equalsIgnoreCase(exitedStr) || "1".equals(exitedStr);
-                    }
-
-                    if (hasExited) {
-                        completed = true;
-                        LOGGER.log(Level.INFO, "Post-clone command completed on VM {0}", vmName);
-                    } else {
-                        LOGGER.log(Level.FINE, "Post-clone command still running on VM {0}...", vmName);
-                    }
-                } else {
-                    LOGGER.log(Level.FINE, "Post-clone command status does not contain 'exited' field for VM {0}...", vmName);
-                }
-            }
-
-            if (!completed) {
-                LOGGER.log(Level.WARNING, "Post-clone command timed out after {0} seconds on VM {1}",
-                          new Object[]{postCloneCommandTimeout, vmName});
-                return;
-            }
-
-            // Process results
-            int exitCode = status.optInt("exitcode", -1);
-            String stdout = status.optString("out-data", "");
-            String stderr = status.optString("err-data", "");
-
-            LOGGER.log(Level.INFO, "Post-clone command completed on VM {0} with exit code: {1}",
-                      new Object[]{vmName, exitCode});
-
-            if (!stdout.isEmpty()) {
-                LOGGER.log(Level.INFO, "Post-clone command STDOUT from VM {0}: {1}", new Object[]{vmName, stdout});
-            }
-
-            if (!stderr.isEmpty() && exitCode != 0) {
-                LOGGER.log(Level.WARNING, "Post-clone command STDERR from VM {0}: {1}", new Object[]{vmName, stderr});
-            }
-
-            if (exitCode != 0) {
-                LOGGER.log(Level.WARNING, "Post-clone command failed on VM {0} with exit code: {1}",
-                          new Object[]{vmName, exitCode});
-            } else {
-                LOGGER.log(Level.INFO, "Post-clone command executed successfully on VM {0}", vmName);
-            }
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            LOGGER.log(Level.WARNING, "Interrupted while executing the post-clone command on VM " + vmName, e);
-        } catch (LoginException | IOException | RuntimeException e) {
-            LOGGER.log(Level.WARNING, "Failed to execute post-clone command on VM " + vmName + ": " + e.getMessage(), e);
+        if (!waitForGuestAgentReady(proxmoxApi, vmId, vmName)) {
+            throw new IllegalStateException("The post-clone command could not run on " + vmName
+                    + ": the QEMU guest agent did not answer within " + waitForGuestAgentTimeoutSeconds
+                    + " seconds. Is the VM started and the guest agent installed and enabled?");
         }
+
+        String pid = proxmoxApi.executeGuestCommand(datacenterNode, vmId, postCloneCommand);
+        LOGGER.log(Level.FINE, "Post-clone command started with PID {0}", pid);
+
+        long deadline = System.currentTimeMillis() + postCloneCommandTimeout * 1000L;
+        JSONObject status = null;
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(2000);
+            status = proxmoxApi.getGuestCommandStatus(datacenterNode, vmId, pid);
+            if (hasExited(status)) {
+                break;
+            }
+            status = null;
+        }
+        if (status == null) {
+            throw new IllegalStateException("The post-clone command did not finish within " + postCloneCommandTimeout
+                    + " seconds on " + vmName);
+        }
+
+        int exitCode = status.optInt("exitcode", -1);
+        String stdout = status.optString("out-data", "");
+        String stderr = status.optString("err-data", "");
+        if (!stdout.isEmpty()) {
+            LOGGER.log(Level.INFO, "Post-clone command output on {0}: {1}", new Object[] {vmName, stdout});
+        }
+        if (exitCode != 0) {
+            throw new IllegalStateException("The post-clone command failed on " + vmName + " with exit code " + exitCode
+                    + (stderr.isEmpty() ? "" : ": " + stderr.trim()));
+        }
+        LOGGER.log(Level.INFO, "Post-clone command finished successfully on {0}", vmName);
+    }
+
+    /** @return whether the guest command status says the process exited; Proxmox versions differ in the type */
+    static boolean hasExited(JSONObject status) {
+        if (status == null || !status.has("exited")) {
+            return false;
+        }
+        Object exited = status.get("exited");
+        if (exited instanceof Boolean) {
+            return (Boolean) exited;
+        }
+        if (exited instanceof Number) {
+            return ((Number) exited).intValue() != 0;
+        }
+        String text = String.valueOf(exited);
+        return "true".equalsIgnoreCase(text) || "1".equals(text);
     }
 
     /**
-     * Wait for the QEMU guest agent to become ready on the VM.
-     * Similar to vSphere's "Wait for VMTools" feature.
+     * Waits until the QEMU guest agent of the VM answers, at most
+     * {@link #getWaitForGuestAgentTimeoutSeconds()} seconds.
+     *
+     * @return whether the guest agent answered in time
      */
-    private void waitForGuestAgentReady(Connector proxmoxApi, Integer vmId, String vmName) {
-        LOGGER.log(Level.INFO, "Waiting for QEMU guest agent to become ready on VM {0} (ID: {1})",
-                  new Object[]{vmName, vmId});
-
-        long startTime = System.currentTimeMillis();
-        long timeoutMs = waitForGuestAgentTimeoutSeconds * 1000L;
-        int pollIntervalMs = 5000; // Poll every 5 seconds
-
-        try {
-            while ((System.currentTimeMillis() - startTime) < timeoutMs) {
-                try {
-                    // Check if guest agent is available
-                    boolean isAvailable = proxmoxApi.isGuestAgentAvailable(datacenterNode, vmId);
-
-                    if (isAvailable) {
-                        LOGGER.log(Level.INFO, "QEMU guest agent is ready on VM {0} (ID: {1})",
-                                  new Object[]{vmName, vmId});
-                        return;
-                    }
-
-                    LOGGER.log(Level.FINE, "QEMU guest agent not ready yet on VM {0}, waiting...", vmName);
-
-                } catch (Exception e) {
-                    // Log but continue polling - guest agent might not be responding yet
-                    LOGGER.log(Level.FINE, "Error checking guest agent status on VM {0}: {1}",
-                              new Object[]{vmName, e.getMessage()});
+    private boolean waitForGuestAgentReady(Connector proxmoxApi, Integer vmId, String vmName)
+            throws InterruptedException {
+        LOGGER.log(Level.INFO, "Waiting for the QEMU guest agent on VM {0} (ID: {1})", new Object[] {vmName, vmId});
+        long deadline = System.currentTimeMillis() + waitForGuestAgentTimeoutSeconds * 1000L;
+        while (true) {
+            try {
+                if (proxmoxApi.isGuestAgentAvailable(datacenterNode, vmId)) {
+                    LOGGER.log(Level.INFO, "QEMU guest agent is ready on VM {0}", vmName);
+                    return true;
                 }
-
-                // Wait before next poll
-                Thread.sleep(pollIntervalMs);
+            } catch (LoginException | RuntimeException e) {
+                LOGGER.log(Level.FINE, "Guest agent of VM " + vmName + " is not ready yet", e);
             }
-
-            // Timeout reached
-            LOGGER.log(Level.WARNING,
-                      "QEMU guest agent did not become ready within {0} seconds on VM {1} (ID: {2}). Continuing anyway.",
-                      new Object[]{waitForGuestAgentTimeoutSeconds, vmName, vmId});
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            LOGGER.log(Level.WARNING, "Interrupted while waiting for guest agent on VM " + vmName, e);
+            if (System.currentTimeMillis() >= deadline) {
+                LOGGER.log(Level.WARNING, "QEMU guest agent did not answer within {0} seconds on VM {1}", new Object[] {
+                    waitForGuestAgentTimeoutSeconds, vmName
+                });
+                return false;
+            }
+            Thread.sleep(5000);
         }
     }
 
@@ -769,20 +724,46 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
 
         @Override
         public String getDisplayName() {
-            return "Proxmox Cloud Slave Template";
+            return "Proxmox agent template";
+        }
+
+        /**
+         * @return the datacenters a template form belongs to: the saved datacenters with the
+         *     hostname (and credential) of the enclosing datacenter form. A datacenter that is not
+         *     saved yet has no match; then all datacenters are offered, as before.
+         */
+        static List<Datacenter> datacentersOf(String hostname, String credentialsId) {
+            List<Datacenter> all = new ArrayList<>();
+            List<Datacenter> matching = new ArrayList<>();
+            String host = Util.fixEmptyAndTrim(hostname);
+            String credential = Util.fixEmptyAndTrim(credentialsId);
+            for (Cloud cloud : Jenkins.get().clouds) {
+                if (!(cloud instanceof Datacenter)) {
+                    continue;
+                }
+                Datacenter datacenter = (Datacenter) cloud;
+                all.add(datacenter);
+                if (host != null
+                        && host.equals(Util.fixEmptyAndTrim(datacenter.getHostname()))
+                        && (credential == null || credential.equals(datacenter.getCredentialsId()))) {
+                    matching.add(datacenter);
+                }
+            }
+            return matching.isEmpty() ? all : matching;
         }
 
         @POST
-        public ListBoxModel doFillDatacenterNodeItems() {
+        public ListBoxModel doFillDatacenterNodeItems(
+                @RelativePath("..") @QueryParameter String hostname,
+                @RelativePath("..") @QueryParameter String credentialsId) {
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
             ListBoxModel items = new ListBoxModel();
             // The node is optional: the datacenter knows where a virtual machine is.
             items.add("[Automatic]", "");
-            
-            for (Cloud cloud : Jenkins.get().clouds) {
-                if (cloud instanceof Datacenter) {
-                    Datacenter datacenter = (Datacenter) cloud;
-                    for (String node : datacenter.getNodes()) {
+            Set<String> seen = new HashSet<>();
+            for (Datacenter datacenter : datacentersOf(hostname, credentialsId)) {
+                for (String node : datacenter.getNodes()) {
+                    if (seen.add(node)) {
                         items.add(node);
                     }
                 }
@@ -791,41 +772,38 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
         }
 
         @POST
-        public ListBoxModel doFillTemplateVmIdItems(@QueryParameter String datacenterNode) {
+        public ListBoxModel doFillTemplateVmIdItems(
+                @RelativePath("..") @QueryParameter String hostname,
+                @RelativePath("..") @QueryParameter String credentialsId,
+                @QueryParameter String datacenterNode) {
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
             ListBoxModel items = new ListBoxModel();
             items.add("[Select]", "");
-            
             // Without a node the virtual machines of all nodes are offered
-            for (Cloud cloud : Jenkins.get().clouds) {
-                if (cloud instanceof Datacenter) {
-                    Datacenter datacenter = (Datacenter) cloud;
-                    Map<Integer, String> machines = datacenter.getQemuMachines(datacenterNode);
-                    for (Map.Entry<Integer, String> entry : machines.entrySet()) {
-                        items.add(entry.getValue() + " (" + entry.getKey() + ")", entry.getKey().toString());
-                    }
+            for (Datacenter datacenter : datacentersOf(hostname, credentialsId)) {
+                Map<Integer, String> machines = datacenter.getQemuMachines(datacenterNode);
+                for (Map.Entry<Integer, String> entry : machines.entrySet()) {
+                    items.add(entry.getValue() + " (" + entry.getKey() + ")", entry.getKey().toString());
                 }
             }
             return items;
         }
 
         @POST
-        public ListBoxModel doFillSnapshotNameItems(@QueryParameter String datacenterNode, 
-                                                   @QueryParameter String templateVmId) {
+        public ListBoxModel doFillSnapshotNameItems(
+                @RelativePath("..") @QueryParameter String hostname,
+                @RelativePath("..") @QueryParameter String credentialsId,
+                @QueryParameter String datacenterNode,
+                @QueryParameter String templateVmId) {
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
             ListBoxModel items = new ListBoxModel();
             items.add("[Select]", "");
-            
             if (templateVmId != null && !templateVmId.isEmpty()) {
                 try {
                     Integer vmId = Integer.parseInt(templateVmId);
-                    for (Cloud cloud : Jenkins.get().clouds) {
-                        if (cloud instanceof Datacenter) {
-                            Datacenter datacenter = (Datacenter) cloud;
-                            List<String> snapshots = datacenter.getQemuMachineSnapshots(datacenterNode, vmId);
-                            for (String snapshot : snapshots) {
-                                items.add(snapshot);
-                            }
+                    for (Datacenter datacenter : datacentersOf(hostname, credentialsId)) {
+                        for (String snapshot : datacenter.getQemuMachineSnapshots(datacenterNode, vmId)) {
+                            items.add(snapshot);
                         }
                     }
                 } catch (NumberFormatException e) {
@@ -876,6 +854,8 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
 
         @POST  
         public FormValidation doCheckTemplateVMStatus(
+                @QueryParameter String hostname,
+                @QueryParameter String credentialsId,
                 @QueryParameter String datacenterNode,
                 @QueryParameter String templateVmId) {
             Jenkins.get().checkPermission(Jenkins.ADMINISTER);
@@ -886,29 +866,26 @@ public class ProxmoxCloudSlaveTemplate extends AbstractDescribableImpl<ProxmoxCl
             
             try {
                 Integer vmId = Integer.parseInt(templateVmId);
-                for (Cloud cloud : Jenkins.get().clouds) {
-                    if (cloud instanceof Datacenter) {
-                        Datacenter datacenter = (Datacenter) cloud;
-                        Connector pveApi = datacenter.proxmoxInstance();
-                        
-                        boolean isRunning = pveApi.isQemuMachineRunning(datacenterNode, vmId);
-                        JSONObject status = pveApi.getQemuMachineStatus(datacenterNode, vmId);
-                        String vmStatus = status.getString("status");
-                        String uptime = status.optString("uptime", "N/A");
-                        
-                        StringBuilder statusMessage = new StringBuilder();
-                        statusMessage.append("Template VM ").append(vmId).append(" Status: ").append(vmStatus);
-                        if (isRunning) {
-                            statusMessage.append(" (Running)");
-                            if (!uptime.equals("N/A")) {
-                                statusMessage.append(", Uptime: ").append(uptime).append("s");
-                            }
-                        } else {
-                            statusMessage.append(" (Stopped)");
+                for (Datacenter datacenter : datacentersOf(hostname, credentialsId)) {
+                    Connector pveApi = datacenter.proxmoxInstance();
+                    
+                    boolean isRunning = pveApi.isQemuMachineRunning(datacenterNode, vmId);
+                    JSONObject status = pveApi.getQemuMachineStatus(datacenterNode, vmId);
+                    String vmStatus = status.getString("status");
+                    String uptime = status.optString("uptime", "N/A");
+                    
+                    StringBuilder statusMessage = new StringBuilder();
+                    statusMessage.append("Template VM ").append(vmId).append(" Status: ").append(vmStatus);
+                    if (isRunning) {
+                        statusMessage.append(" (Running)");
+                        if (!uptime.equals("N/A")) {
+                            statusMessage.append(", Uptime: ").append(uptime).append("s");
                         }
-                        
-                        return FormValidation.ok(statusMessage.toString());
+                    } else {
+                        statusMessage.append(" (Stopped)");
                     }
+                    
+                    return FormValidation.ok(statusMessage.toString());
                 }
                 return FormValidation.error("No Proxmox datacenter found");
             } catch (NumberFormatException e) {

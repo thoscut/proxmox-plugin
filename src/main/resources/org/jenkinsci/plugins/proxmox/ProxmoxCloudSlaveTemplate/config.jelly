@@ -4,35 +4,33 @@
     <!-- Basic Configuration -->
     <f:entry title="${%Template Name}" field="templateName"
              help="${descriptor.getHelpFile('templateName')}">
-        <f:textbox placeholder="e.g., Ubuntu 22.04 Docker"/>
+        <f:textbox placeholder="e.g. Ubuntu 24.04 Docker"/>
     </f:entry>
 
     <f:entry title="${%Labels}" field="labels"
              help="${descriptor.getHelpFile('labels')}">
-        <f:textbox placeholder="e.g., linux docker kubernetes"/>
+        <f:textbox placeholder="e.g. linux docker"/>
     </f:entry>
 
-    <!-- VM Configuration Section -->
-    <f:advanced title="${%VM Configuration}">
-        <f:entry title="${%Datacenter Node}" field="datacenterNode"
-                 help="${descriptor.getHelpFile('datacenterNode')}">
-            <f:select />
-        </f:entry>
+    <!-- The virtual machine to clone: required, so it is not hidden behind "Advanced" -->
+    <f:entry title="${%Datacenter Node}" field="datacenterNode"
+             help="${descriptor.getHelpFile('datacenterNode')}">
+        <f:select />
+    </f:entry>
 
-        <f:entry title="${%Template VM ID}" field="templateVmId"
-                 help="${descriptor.getHelpFile('templateVmId')}">
-            <f:select fillDependsOn="datacenterNode" />
-        </f:entry>
+    <f:entry title="${%Template VM ID}" field="templateVmId"
+             help="${descriptor.getHelpFile('templateVmId')}">
+        <f:select />
+    </f:entry>
 
-        <f:entry title="${%Snapshot Name}" field="snapshotName"
-                 help="${descriptor.getHelpFile('snapshotName')}">
-            <f:select fillDependsOn="datacenterNode,templateVmId" />
-        </f:entry>
+    <f:entry title="${%Snapshot Name}" field="snapshotName"
+             help="${descriptor.getHelpFile('snapshotName')}">
+        <f:select />
+    </f:entry>
 
-        <f:validateButton title="${%Check Template VM Status}" progress="${%Checking status...}"
-                          method="checkTemplateVMStatus"
-                          with="datacenterNode,templateVmId"/>
-    </f:advanced>
+    <f:validateButton title="${%Check Template VM Status}" progress="${%Checking status...}"
+                      method="checkTemplateVMStatus"
+                      with="hostname,credentialsId,datacenterNode,templateVmId"/>
 
     <!-- Clone Configuration Section -->
     <f:advanced title="${%Clone Configuration}">
@@ -40,7 +38,7 @@
                  help="${descriptor.getHelpFile('linkedClone')}">
             <f:checkbox default="false" />
             <f:description>
-                Faster provisioning using linked clones. Requires snapshot.
+                Fast and space-saving. Only works if the template VM is a Proxmox template.
             </f:description>
         </f:entry>
 
@@ -61,7 +59,7 @@
                  help="${descriptor.getHelpFile('waitForGuestAgent')}">
             <f:checkbox default="false" />
             <f:description>
-                More reliable than fixed waiting period. Requires QEMU Guest Agent installed.
+                More reliable than a fixed waiting period. Requires the QEMU guest agent in the template.
             </f:description>
         </f:entry>
 
@@ -76,7 +74,7 @@
         <f:optionalBlock title="${%Run Post-Clone Command}" field="runPostCloneCommand" inline="true">
             <f:entry title="${%Command}" field="postCloneCommand"
                      help="${descriptor.getHelpFile('postCloneCommand')}">
-                <f:textarea cols="80" rows="3" placeholder="Command to run via QEMU Guest Agent after cloning"/>
+                <f:textarea cols="80" rows="3" placeholder="e.g. apt-get update &amp;&amp; apt-get install -y git"/>
             </f:entry>
 
             <f:entry title="${%Timeout (seconds)}" field="postCloneCommandTimeout"
@@ -92,7 +90,7 @@
                  help="${descriptor.getHelpFile('instanceCap')}">
             <f:number default="10" clazz="number" min="0" step="1"/>
             <f:description>
-                Maximum VMs from this template. Set to 0 for unlimited.
+                Maximum number of agents from this template at the same time. 0 means no limit.
             </f:description>
         </f:entry>
 
@@ -100,7 +98,7 @@
                  help="${descriptor.getHelpFile('forceCleanupRunningVMs')}">
             <f:checkbox default="false" />
             <f:description>
-                Delete orphaned VMs even if running. Use with caution!
+                Also delete clones of this Jenkins that lost their agent while they are still running.
             </f:description>
         </f:entry>
 
@@ -117,13 +115,16 @@
         <f:entry title="${%Max Idle Minutes}" field="maxIdleMinutes"
                  help="${descriptor.getHelpFile('maxIdleMinutes')}">
             <f:number default="30" clazz="number" min="0" step="1"/>
+            <f:description>
+                Used when no retention strategy is selected below.
+            </f:description>
         </f:entry>
 
         <f:entry title="${%Limited Builds Before Disconnect}" field="limitedBuildsBeforeDisconnect"
                  help="${descriptor.getHelpFile('limitedBuildsBeforeDisconnect')}">
             <f:number default="0" clazz="number" min="0" step="1"/>
             <f:description>
-                Disconnect agent after this many builds. Set to 0 for unlimited builds.
+                Remove the agent and delete its clone after this many builds. 0 means no limit.
             </f:description>
         </f:entry>
     </f:advanced>

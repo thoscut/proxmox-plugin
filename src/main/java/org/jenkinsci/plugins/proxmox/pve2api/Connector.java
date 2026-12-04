@@ -763,18 +763,21 @@ public class Connector implements AutoCloseable {
     /**
      * Splits a command line into the argument vector the QEMU guest agent expects. Windows commands
      * are recognised by their well known prefixes and run through {@code cmd.exe} or PowerShell,
-     * everything else is run through {@code /bin/sh}.
+     * everything else is run as one command line through {@code /bin/sh -c}.
      */
     static List<String> guestCommandArguments(String command) {
         String lower = command.toLowerCase(Locale.ROOT);
         List<String> arguments = new ArrayList<>();
         String remainder;
         if (!looksLikeWindowsCommand(lower)) {
-            // QEMU guest agent format: ["/bin/sh", "--", "-c", "arg1", "arg2", ...]
+            // The guest agent starts the first element as the program and passes the others as its
+            // arguments, without a shell. The shell gets the whole command line as one argument, so
+            // that quoting, pipes, "&&" and redirections work. ("--" before "-c" would make the
+            // shell look for a script named "-c".)
             arguments.add("/bin/sh");
-            arguments.add("--");
             arguments.add("-c");
-            remainder = command;
+            arguments.add(command);
+            return arguments;
         } else if (lower.startsWith("powershell")) {
             // PowerShell does not accept a '--' separator (it causes parse errors).
             arguments.add(POWERSHELL_EXE);
