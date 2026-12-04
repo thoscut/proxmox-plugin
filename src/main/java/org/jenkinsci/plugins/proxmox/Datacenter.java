@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.security.auth.login.LoginException;
@@ -83,6 +84,8 @@ public class Datacenter extends Cloud {
     private transient volatile ProxmoxAuth resolvedAuth;
     private transient volatile long resolvedAuthAtMs;
     private transient ProxmoxCloudStatistics statistics;
+    /** Agents that were planned and are not yet provisioned or failed; see {@link #remainingCapacity()}. */
+    private transient AtomicInteger pendingProvisions;
 
     @DataBoundConstructor
     public Datacenter(
@@ -156,38 +159,44 @@ public class Datacenter extends Cloud {
             return plannedNodes;
         }
 
-        getStatistics().recordProvisioningAttempt();
-
         // Orphans are cleaned up by ProxmoxCleanupTask; doing it here would delay the start of builds.
 
+        int datacenterCapacity = remainingCapacity();
         for (ProxmoxCloudSlaveTemplate template : getTemplates()) {
-            if (template.canProvision(label)) {
-                int currentSlaves = getCurrentSlaveCount();
-                int availableCapacity = Math.max(0, instanceCap - currentSlaves);
-                int toProvision = Math.min(excessWorkload, availableCapacity);
-
-                if (toProvision > 0) {
-                    for (int i = 0; i < toProvision; i++) {
-                        String plannedNodeName = template.getTemplateName() + "-" + System.currentTimeMillis();
-
-                        // Identifies the provisioning attempt for the cloud statistics plugin
-                        ProvisioningActivity.Id provisioningId = new ProvisioningActivity.Id(
-                                getDatacenterDescription(), template.getTemplateName(), plannedNodeName);
-
-                        ProxmoxPlannedNode plannedNode = new ProxmoxPlannedNode(
-                                provisioningId,
-                                getDatacenterDescription(),
-                                template.getTemplateName(),
-                                Computer.threadPoolForRemoting.submit(
-                                        new ProvisioningCallback(template, plannedNodeName, provisioningId)),
-                                Integer.parseInt(template.getNumExecutors()));
-
-                        plannedNodes.add(plannedNode);
-                    }
-                    excessWorkload -= toProvision;
-                    if (excessWorkload <= 0) break;
-                }
+            if (excessWorkload <= 0 || datacenterCapacity <= 0) {
+                break;
             }
+            if (!template.canProvision(label)) {
+                continue;
+            }
+            int toProvision = Math.min(excessWorkload, Math.min(datacenterCapacity, template.remainingCapacity()));
+            if (toProvision <= 0) {
+                LOGGER.log(Level.FINE, "Template {0} has reached its instance cap", template.getTemplateName());
+                continue;
+            }
+            for (int i = 0; i < toProvision; i++) {
+                String plannedNodeName = template.newAgentName();
+                getStatistics().recordProvisioningAttempt();
+
+                // Identifies the provisioning attempt for the cloud statistics plugin
+                ProvisioningActivity.Id provisioningId = new ProvisioningActivity.Id(
+                        getDatacenterDescription(), template.getTemplateName(), plannedNodeName);
+
+                // Counted against both instance caps until the agent exists or the attempt failed
+                template.reserve();
+                pendingProvisions().incrementAndGet();
+                ProxmoxPlannedNode plannedNode = new ProxmoxPlannedNode(
+                        provisioningId,
+                        getDatacenterDescription(),
+                        template.getTemplateName(),
+                        Computer.threadPoolForRemoting.submit(
+                                new ProvisioningCallback(template, plannedNodeName, provisioningId)),
+                        VirtualMachineSlave.parseExecutors(template.getNumExecutors()));
+
+                plannedNodes.add(plannedNode);
+            }
+            excessWorkload -= toProvision;
+            datacenterCapacity -= toProvision;
         }
 
         return plannedNodes;
@@ -213,15 +222,15 @@ public class Datacenter extends Cloud {
 
         // Orphans are cleaned up by ProxmoxCleanupTask; doing it here would delay scheduling decisions.
 
-        int currentSlaves = getCurrentSlaveCount();
+        if (remainingCapacity() <= 0) {
+            LOGGER.log(Level.FINE, "canProvision: datacenter {0} has reached its instance cap of {1}", new Object[] {
+                getDatacenterDescription(), instanceCap
+            });
+            return false;
+        }
         for (ProxmoxCloudSlaveTemplate template : getTemplates()) {
-            if (template.canProvision(label)) {
-                boolean hasCapacity = currentSlaves < instanceCap;
-                LOGGER.log(
-                        Level.FINE,
-                        "canProvision: Template {0} matches label {1}; capacity {2} of {3} used",
-                        new Object[] {template.getTemplateName(), label, currentSlaves, instanceCap});
-                return hasCapacity;
+            if (template.canProvision(label) && template.remainingCapacity() > 0) {
+                return true;
             }
         }
         return false;
@@ -273,18 +282,42 @@ public class Datacenter extends Cloud {
                 // Jenkins core adds the node and triggers the launch phase
                 return result;
             } catch (Exception e) {
+                LOGGER.log(Level.WARNING, "Provisioning of " + plannedNodeName + " failed", e);
                 getStatistics().recordProvisioningFailure(e.getMessage());
                 throw e;
+            } finally {
+                template.release();
+                pendingProvisions().decrementAndGet();
             }
         }
     }
 
-    private int getCurrentSlaveCount() {
+    private synchronized AtomicInteger pendingProvisions() {
+        if (pendingProvisions == null) {
+            pendingProvisions = new AtomicInteger();
+        }
+        return pendingProvisions;
+    }
+
+    /**
+     * @return how many more agents the instance cap of the datacenter allows: the cap minus the
+     *     provisioned agents and the agents being provisioned. {@code Integer.MAX_VALUE} if the cap
+     *     is 0 (no limit). Agents that were bound to an existing virtual machine by hand do not count.
+     */
+    int remainingCapacity() {
+        if (instanceCap <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        return Math.max(0, instanceCap - getProvisionedAgentCount() - pendingProvisions().get());
+    }
+
+    /** @return the agents that the templates of this datacenter provisioned and that still exist */
+    int getProvisionedAgentCount() {
         int count = 0;
         String description = getDatacenterDescription();
         for (Node node : Jenkins.get().getNodes()) {
-            if (node instanceof ProxmoxAgent
-                    && description.equals(((ProxmoxAgent) node).getDatacenterDescription())) {
+            if (node instanceof ProvisionedVirtualMachineSlave
+                    && description.equals(((ProvisionedVirtualMachineSlave) node).getDatacenterDescription())) {
                 count++;
             }
         }
@@ -447,26 +480,31 @@ public class Datacenter extends Cloud {
 
         summary.append("<br><br>");
 
-        // Capacity Information
-        summary.append("<strong>Capacity:</strong> ")
-                .append(stats.getCurrentSlaveCount())
-                .append("/")
-                .append(instanceCap)
-                .append(" slaves (")
-                .append(Math.max(0, instanceCap - stats.getCurrentSlaveCount()))
-                .append(" available)<br>");
+        // Capacity of provisioned agents; agents on existing virtual machines do not count
+        int provisioned = getProvisionedAgentCount();
+        summary.append("<strong>Provisioned agents:</strong> ").append(provisioned);
+        if (instanceCap > 0) {
+            summary.append(" of at most ")
+                    .append(instanceCap)
+                    .append(" (")
+                    .append(Math.max(0, instanceCap - provisioned))
+                    .append(" free)");
+        } else {
+            summary.append(" (no limit)");
+        }
+        summary.append("<br>");
 
-        // Slave Status
-        summary.append("<strong>Slaves:</strong> ")
+        // Agent Status
+        summary.append("<strong>All agents:</strong> ")
                 .append(stats.getOnlineSlaves())
                 .append(" online, ")
                 .append(stats.getOfflineSlaves())
                 .append(" offline, ")
                 .append(stats.getTemporarilyOfflineSlaves())
-                .append(" temp-offline");
+                .append(" temporarily offline");
 
         if (stats.getProvisioningSlaves() > 0) {
-            summary.append(", ").append(stats.getProvisioningSlaves()).append(" provisioning");
+            summary.append(", ").append(stats.getProvisioningSlaves()).append(" being provisioned");
         }
         summary.append("<br>");
 
@@ -848,7 +886,7 @@ public class Datacenter extends Cloud {
     }
 
     /** @return the identifier of this Jenkins instance that is part of the names of cloned VMs. */
-    private static String getJenkinsInstanceId() {
+    static String getJenkinsInstanceId() {
         try {
             String rootUrl = Jenkins.get().getRootUrl();
             if (rootUrl != null && !rootUrl.isEmpty()) {
@@ -865,9 +903,10 @@ public class Datacenter extends Cloud {
         }
     }
 
-    /** Names of cloned VMs follow the pattern {@code templateName-instanceId-timestamp}. */
+    /** Names of cloned VMs follow the pattern of {@link ProxmoxCloudSlaveTemplate#newAgentName()}. */
     private boolean belongsToThisInstance(String vmName, String templateName) {
-        return vmName != null && vmName.startsWith(templateName + "-" + getJenkinsInstanceId() + "-");
+        return vmName != null
+                && vmName.startsWith(ProxmoxCloudSlaveTemplate.clonePrefix(templateName, getJenkinsInstanceId()));
     }
 
     private void cleanupOrphanedVMsForTemplate(

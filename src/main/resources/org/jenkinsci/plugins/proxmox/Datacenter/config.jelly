@@ -37,7 +37,7 @@
              help="${descriptor.getHelpFile('instanceCap')}">
         <f:number default="10" clazz="number" min="0" step="1"/>
         <f:description>
-            Maximum number of VMs across all templates. Set to 0 for unlimited.
+            Maximum number of provisioned agents over all templates. 0 means no limit.
         </f:description>
     </f:entry>
 

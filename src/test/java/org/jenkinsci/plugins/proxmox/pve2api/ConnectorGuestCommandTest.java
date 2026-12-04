@@ -15,12 +15,17 @@ class ConnectorGuestCommandTest {
     private static final String POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
     @Test
-    void unix_commands_run_through_the_shell() {
-        assertThat(
-                Connector.guestCommandArguments("ls -la /tmp"), contains("/bin/sh", "--", "-c", "ls", "-la", "/tmp"));
+    void unix_commands_run_through_the_shell_as_one_command_line() {
+        assertThat(Connector.guestCommandArguments("ls -la /tmp"), contains("/bin/sh", "-c", "ls -la /tmp"));
         assertThat(
                 Connector.guestCommandArguments("systemctl status nginx"),
-                contains("/bin/sh", "--", "-c", "systemctl", "status", "nginx"));
+                contains("/bin/sh", "-c", "systemctl status nginx"));
+    }
+
+    @Test
+    void shell_syntax_reaches_the_shell_unchanged() {
+        String command = "apt-get update && echo 'two  spaces' | tee /tmp/out.txt";
+        assertThat(Connector.guestCommandArguments(command), contains("/bin/sh", "-c", command));
     }
 
     @Test

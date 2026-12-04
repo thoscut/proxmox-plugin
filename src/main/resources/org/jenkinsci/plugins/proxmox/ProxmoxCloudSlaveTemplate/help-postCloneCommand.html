@@ -1,43 +1,31 @@
 <div>
     <p>
-        Command to execute on the VM via QEMU Guest Agent after cloning and before the agent connects to Jenkins.
+        A command that is run in every new clone through the QEMU guest agent, after the clone was
+        started and before the agent connects to Jenkins.
     </p>
     <p>
-        <strong>Requirements:</strong>
+        The plugin waits for the guest agent (at most the guest agent timeout), runs the command and
+        waits for it to finish. <strong>If the guest agent does not answer, the command takes longer
+        than its timeout or exits with a code other than 0, the provisioning fails and the clone is
+        deleted.</strong> Jenkins then tries again with a new clone, and the reason is in the Jenkins
+        log and the cloud statistics. This way no agent starts in a half-prepared state.
     </p>
-    <ul>
-        <li>QEMU Guest Agent must be installed and running on the template VM</li>
-        <li>The command runs with the privileges of the guest agent (usually root/SYSTEM)</li>
-        <li>The VM must be started before the command can execute</li>
-    </ul>
     <p>
-        <strong>Common Use Cases:</strong>
+        <strong>Requirements:</strong> "Start VM After Clone" is enabled, and the QEMU guest agent
+        is installed and enabled in the template. The command runs with the rights of the guest
+        agent, usually root or SYSTEM.
     </p>
-    <ul>
-        <li>Update hostname or network configuration</li>
-        <li>Run cloud-init or configuration management tools</li>
-        <li>Update system packages</li>
-        <li>Configure VM-specific settings</li>
-        <li>Prepare the environment for Jenkins</li>
-    </ul>
     <p>
-        <strong>Example Commands:</strong>
+        On Linux the command is run as one command line by <code>/bin/sh -c</code>, so quotes,
+        pipes, <code>&amp;&amp;</code> and redirections work. Commands that start with
+        <code>cmd</code>, <code>powershell</code> or a Windows path run on Windows.
     </p>
-    <pre><code># Linux - Update packages
-apt-get update &amp;&amp; apt-get upgrade -y
+    <p><strong>Examples:</strong></p>
+    <pre><code># Linux
+apt-get update &amp;&amp; apt-get install -y git
 
-# Windows - Set computer name
-powershell.exe Rename-Computer -NewName "jenkins-agent-$(date +%s)" -Force
+/opt/ci/prepare-agent.sh &gt; /var/log/prepare-agent.log 2&gt;&amp;1
 
-# Run a configuration script
-/opt/setup-jenkins-agent.sh</code></pre>
-    <p>
-        <strong>Important:</strong>
-    </p>
-    <ul>
-        <li>The command should complete within the configured timeout</li>
-        <li>For long-running tasks, consider using background processes</li>
-        <li>Test commands manually via Proxmox before using in production</li>
-        <li>Use absolute paths for executables</li>
-    </ul>
+# Windows
+powershell -File C:\ci\prepare-agent.ps1</code></pre>
 </div>

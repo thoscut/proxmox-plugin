@@ -452,7 +452,7 @@ class ConnectorHttpTest {
         assertThat(connector.executeGuestCommand("pve1", 100, "ls -la /tmp"), is("42"));
 
         JSONObject body = new JSONObject(bodies.get("POST nodes/pve1/qemu/100/agent/exec"));
-        assertThat(body.getJSONArray("command").toString(), is("[\"/bin/sh\",\"--\",\"-c\",\"ls\",\"-la\",\"/tmp\"]"));
+        assertThat(body.getJSONArray("command").toString(), is("[\"/bin/sh\",\"-c\",\"ls -la /tmp\"]"));
     }
 
     @Test
