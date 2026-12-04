@@ -12,6 +12,7 @@ import hudson.slaves.CloudRetentionStrategy;
 import hudson.slaves.JNLPLauncher;
 import hudson.slaves.RetentionStrategy;
 import hudson.util.Secret;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -40,7 +41,10 @@ class ProvisioningCapacityTest {
     }
 
     private static ProxmoxCloudSlaveTemplate template(String name, String labels, int instanceCap) {
-        return TestUtilities.createTestTemplate(name, labels, "", "100", "base-snapshot", instanceCap, true, false);
+        // A mutable list: Jenkins saves the cloud, and XStream cannot write Collections.emptyList()
+        return new ProxmoxCloudSlaveTemplate(
+                name, labels, "/home/jenkins", "1", "", "100", "base-snapshot", instanceCap, 30, 0, true, false, 0,
+                new JNLPLauncher(), RetentionStrategy.NOOP, new ArrayList<>(), null, 60, false, false);
     }
 
     private static ProvisionedVirtualMachineSlave agent(String name, String datacenter, String templateName)
@@ -163,7 +167,7 @@ class ProvisioningCapacityTest {
 
         ProxmoxCloudSlaveTemplate withoutStrategy = new ProxmoxCloudSlaveTemplate(
                 "t", "linux", "/home/jenkins", "1", "", "100", "current", 0, 15, 0, true, false, 0,
-                new JNLPLauncher(), null, Collections.emptyList(), null, 60, false, false);
+                new JNLPLauncher(), null, new ArrayList<>(), null, 60, false, false);
         assertThat(withoutStrategy.effectiveRetentionStrategy(), instanceOf(CloudRetentionStrategy.class));
     }
 
